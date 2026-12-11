@@ -84,3 +84,47 @@ def test_missing_binary_is_an_error_row(ledger, monkeypatch):
 def test_empty_prompt_is_usage_error(ledger):
     assert main(["run", "--prompt", "   ", "--ledger", str(ledger)]) == 2
     assert not ledger.exists()
+
+
+def test_limit_stall_reroutes_down_the_ladder(ledger, monkeypatch, capsys):
+    monkeypatch.setenv("FAKE_CLAUDE_OK_MODEL", "haiku")
+    code = run(ledger, "--ladder", "opus,sonnet,haiku", mode="limit-except-model", monkeypatch=monkeypatch)
+    assert code == 0
+    got = [(r["model"], r["status"], r["decision"], r["to_model"]) for r in rows(ledger)]
+    assert got == [
+        ("opus", "limit_stall", "reroute", "sonnet"),
+        ("sonnet", "limit_stall", "reroute", "haiku"),
+        ("haiku", "ok", "done", None),
+    ]
+    assert all(r["run_id"] == rows(ledger)[0]["run_id"] for r in rows(ledger))
+    assert "instead of waiting" in capsys.readouterr().err
+
+
+def test_limit_stall_on_last_rung_exits_3(ledger, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_OK_MODEL", "haiku")
+    code = run(ledger, "--ladder", "opus,sonnet", mode="limit-except-model", monkeypatch=monkeypatch)
+    assert code == 3
+    assert [(r["model"], r["decision"]) for r in rows(ledger)] == [("opus", "reroute"), ("sonnet", "stop")]
+
+
+def test_hang_retries_then_reroutes(ledger, monkeypatch):
+    code = run(ledger, "--ladder", "opus,haiku", "--idle-timeout", "1.5", "--retries", "1",
+               mode="hang", monkeypatch=monkeypatch)
+    assert code == 4
+    got = [(r["model"], r["rung_attempt"], r["decision"]) for r in rows(ledger)]
+    assert got == [("opus", 1, "retry"), ("opus", 2, "reroute"), ("haiku", 1, "retry"), ("haiku", 2, "stop")]
+
+
+def test_ladder_and_model_together_is_usage_error(ledger, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
+    code = run(ledger, "--ladder", "opus,haiku", "--model", "haiku", monkeypatch=monkeypatch)
+    assert code == 2 and not ledger.exists()
+
+
+def test_summary_counts_reroutes(ledger, monkeypatch, capsys):
+    monkeypatch.setenv("FAKE_CLAUDE_OK_MODEL", "haiku")
+    run(ledger, "--ladder", "opus,sonnet,haiku", mode="limit-except-model", monkeypatch=monkeypatch)
+    capsys.readouterr()
+    assert main(["summary", "--ledger", str(ledger)]) == 0
+    out = capsys.readouterr().out
+    assert "attempts: 3" in out and "reroutes: 2" in out and "retries: 0" in out

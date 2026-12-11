@@ -1,0 +1,37 @@
+== 1. hang flag: stub prints nothing after init; idle watchdog kills its process group
+[ee13164c92] attempt 1 on default: hang - no output for the idle timeout; process group killed
+[ee13164c92]   decision: stop - hang on default after 1 attempt(s); no cheaper rung left
+exit=4
+
+== 2. limit-stall flag + reroute: plan limit on opus and sonnet, haiku succeeds
+[ba5e9774f0] attempt 1 on opus: limit_stall - plan limit: Claude AI usage limit reached. Your limit resets at 5pm (America/New_York).
+[ba5e9774f0]   decision: reroute - plan limit on opus: moved to cheaper rung sonnet instead of waiting
+[ba5e9774f0] attempt 2 on sonnet: limit_stall - plan limit: Claude AI usage limit reached. Your limit resets at 5pm (America/New_York).
+[ba5e9774f0]   decision: reroute - plan limit on sonnet: moved to cheaper rung haiku instead of waiting
+[ba5e9774f0] attempt 3 on haiku: ok - result event, is_error=false
+[ba5e9774f0]   decision: done - ok
+stub-ok
+exit=0
+
+== 3. limit-stall on the last rung: nothing cheaper, the run stops (exit 3)
+[5b754742ad] attempt 1 on haiku: limit_stall - plan limit: Claude AI usage limit reached. Your limit resets at 5pm (America/New_York).
+[5b754742ad]   decision: stop - plan limit on haiku, the last rung: nothing cheaper; wait for the reset
+exit=3
+
+== ledger rows written (one per attempt)
+{"attempt": 1, "cost_usd": null, "decision": "stop", "decision_reason": "hang on default after 1 attempt(s); no cheaper rung left", "duration_s": 2.5, "exit_code": -15, "model": null, "prompt_chars": 4, "reason": "no output for the idle timeout; process group killed", "run_id": "ee13164c92", "rung": 0, "rung_attempt": 1, "status": "hang", "to_model": null, "ts": "2026-12-11T18:21:25+00:00"}
+{"attempt": 1, "cost_usd": 0.0, "decision": "reroute", "decision_reason": "plan limit on opus: moved to cheaper rung sonnet instead of waiting", "duration_s": 0.5, "exit_code": 1, "model": "opus", "prompt_chars": 4, "reason": "plan limit: Claude AI usage limit reached. Your limit resets at 5pm (America/New_York).", "run_id": "ba5e9774f0", "rung": 0, "rung_attempt": 1, "status": "limit_stall", "to_model": "sonnet", "ts": "2026-12-11T18:21:25+00:00"}
+{"attempt": 2, "cost_usd": 0.0, "decision": "reroute", "decision_reason": "plan limit on sonnet: moved to cheaper rung haiku instead of waiting", "duration_s": 0.5, "exit_code": 1, "model": "sonnet", "prompt_chars": 4, "reason": "plan limit: Claude AI usage limit reached. Your limit resets at 5pm (America/New_York).", "run_id": "ba5e9774f0", "rung": 1, "rung_attempt": 1, "status": "limit_stall", "to_model": "haiku", "ts": "2026-12-11T18:21:26+00:00"}
+{"attempt": 3, "cost_usd": 0.0123, "decision": "done", "decision_reason": "ok", "duration_s": 0.5, "exit_code": 0, "model": "haiku", "prompt_chars": 4, "reason": "result event, is_error=false", "run_id": "ba5e9774f0", "rung": 2, "rung_attempt": 1, "status": "ok", "to_model": null, "ts": "2026-12-11T18:21:26+00:00"}
+{"attempt": 1, "cost_usd": 0.0, "decision": "stop", "decision_reason": "plan limit on haiku, the last rung: nothing cheaper; wait for the reset", "duration_s": 0.5, "exit_code": 1, "model": "haiku", "prompt_chars": 4, "reason": "plan limit: Claude AI usage limit reached. Your limit resets at 5pm (America/New_York).", "run_id": "5b754742ad", "rung": 0, "rung_attempt": 1, "status": "limit_stall", "to_model": null, "ts": "2026-12-11T18:21:27+00:00"}
+
+== summary
+attempts: 5  runs: 3  retries: 0  reroutes: 2  cost: $0.0123
+  ok           1
+  hang         1
+  limit_stall  3
+  error        0
+runs:
+  5b754742ad  attempts=1  last=limit_stall  cost=$0.0000
+  ba5e9774f0  attempts=3  last=ok  cost=$0.0123
+  ee13164c92  attempts=1  last=hang  cost=$0.0000

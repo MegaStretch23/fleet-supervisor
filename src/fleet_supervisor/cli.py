@@ -5,8 +5,9 @@
 
 Every attempt appends one JSON row to the ledger: hangs (idle or wall-clock
 watchdog, process group killed), plan-limit stalls, errors, cost per attempt
-and retries. Exit codes: 0 ok, 2 usage, 3 limit stall (not retried), 4 hang
-after the last retry, 5 error after the last retry.
+and retries, and every reroute to a cheaper model rung (--ladder). Exit codes:
+0 ok, 2 usage, 3 limit stall with no cheaper rung left, 4 hang with no cheaper
+rung left, 5 error after the last retry.
 """
 
 from __future__ import annotations
@@ -25,7 +26,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .detect import ERROR, HANG, LIMIT_STALL, OK, Attempt, classify, is_retryable
+from .detect import ERROR, HANG, LIMIT_STALL, OK, Attempt, classify
+from .reroute import DONE, REROUTE, RETRY, decide, parse_ladder
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -124,7 +126,7 @@ def run_attempt(
     return attempt, duration, proc.returncode
 
 
-def build_argv(args: argparse.Namespace, prompt: str) -> list[str]:
+def build_argv(args: argparse.Namespace, prompt: str, model: str | None) -> list[str]:
     argv = shlex.split(args.claude_bin) + [
         "-p",
         prompt,
@@ -132,8 +134,8 @@ def build_argv(args: argparse.Namespace, prompt: str) -> list[str]:
         "stream-json",
         "--verbose",
     ]
-    if args.model:
-        argv += ["--model", args.model]
+    if model:
+        argv += ["--model", model]
     if args.max_budget_usd is not None:
         argv += ["--max-budget-usd", str(args.max_budget_usd)]
     for extra in args.claude_arg or []:
@@ -181,14 +183,30 @@ def cmd_run(args: argparse.Namespace) -> int:
         print("fleet-supervisor: empty prompt", file=sys.stderr)
         return EXIT_USAGE
 
+    if args.ladder is not None and args.model is not None:
+        print("fleet-supervisor: use --ladder or --model, not both", file=sys.stderr)
+        return EXIT_USAGE
+    if args.ladder is not None:
+        rungs: list[str | None] = list(parse_ladder(args.ladder))
+        if not rungs:
+            print("fleet-supervisor: --ladder has no model names", file=sys.stderr)
+            return EXIT_USAGE
+    else:
+        rungs = [args.model]
+
     run_id = args.run_id or uuid.uuid4().hex[:10]
     ledger = Path(args.ledger)
-    max_attempts = 1 + max(0, args.retries)
+    rung = 0
+    rung_attempts = 0
+    attempt_no = 0
     last_status = ERROR
-    for attempt_no in range(1, max_attempts + 1):
+    while True:
+        attempt_no += 1
+        rung_attempts += 1
+        model = rungs[rung]
         try:
             attempt, duration, code = run_attempt(
-                build_argv(args, prompt),
+                build_argv(args, prompt, model),
                 idle_timeout=args.idle_timeout,
                 wall_timeout=args.wall_timeout,
             )
@@ -196,39 +214,50 @@ def cmd_run(args: argparse.Namespace) -> int:
             attempt = Attempt(ERROR, f"claude binary not found: {exc.filename}")
             duration, code = 0.0, None
 
+        last_status = attempt.status
+        decision = decide(
+            attempt.status,
+            rungs=rungs,
+            rung=rung,
+            rung_attempts=rung_attempts,
+            retries=args.retries,
+        )
         append_row(
             ledger,
             {
                 "ts": _now(),
                 "run_id": run_id,
                 "attempt": attempt_no,
+                "rung": rung,
+                "rung_attempt": rung_attempts,
                 "status": attempt.status,
                 "reason": attempt.reason,
                 "exit_code": code,
                 "duration_s": round(duration, 2),
                 "cost_usd": attempt.cost_usd,
-                "model": args.model,
+                "model": model,
+                "decision": decision.action,
+                "decision_reason": decision.reason,
+                "to_model": decision.to_model if decision.action == REROUTE else None,
                 "prompt_chars": len(prompt),
             },
         )
         print(
-            f"[{run_id}] attempt {attempt_no}/{max_attempts}: {attempt.status} - {attempt.reason}",
+            f"[{run_id}] attempt {attempt_no} on {model or 'default'}: {attempt.status} - {attempt.reason}"
+            f"\n[{run_id}]   decision: {decision.action} - {decision.reason}",
             file=sys.stderr,
         )
-        if attempt.status == OK:
+        if decision.action == DONE:
             print(attempt.result_text)
             return EXIT_OK
-        if attempt.status == LIMIT_STALL:
-            print(
-                f"[{run_id}] plan limit reached; not retried (reroute or wait for the reset)",
-                file=sys.stderr,
-            )
-            return EXIT_LIMIT
-        last_status = attempt.status
-        if attempt_no < max_attempts and is_retryable(attempt.status):
-            time.sleep(args.backoff * attempt_no)
-
-    return EXIT_HANG if last_status == HANG else EXIT_ERROR
+        if decision.action == REROUTE:
+            rung += 1
+            rung_attempts = 0
+            continue
+        if decision.action == RETRY:
+            time.sleep(args.backoff * rung_attempts)
+            continue
+        return {LIMIT_STALL: EXIT_LIMIT, HANG: EXIT_HANG}.get(last_status, EXIT_ERROR)
 
 
 def cmd_summary(args: argparse.Namespace) -> int:
@@ -249,8 +278,13 @@ def cmd_summary(args: argparse.Namespace) -> int:
         if isinstance(cost, (int, float)):
             run["cost"] += float(cost)
             total_cost += float(cost)
-    retries = sum(1 for row in rows if int(row.get("attempt", 1) or 1) > 1)
-    print(f"attempts: {len(rows)}  runs: {len(runs)}  retries: {retries}  cost: ${total_cost:.4f}")
+    # retries = attempts after the first on the same rung; reroutes = moves to a cheaper rung
+    retries = sum(1 for row in rows if int(row.get("rung_attempt", row.get("attempt", 1)) or 1) > 1)
+    reroutes = sum(1 for row in rows if row.get("decision") == REROUTE)
+    print(
+        f"attempts: {len(rows)}  runs: {len(runs)}  retries: {retries}  reroutes: {reroutes}"
+        f"  cost: ${total_cost:.4f}"
+    )
     for status in (OK, HANG, LIMIT_STALL, ERROR):
         print(f"  {status:<12} {counts.get(status, 0)}")
     if args.by_run:
@@ -276,6 +310,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--claude-bin", default=os.environ.get("FLEET_CLAUDE_BIN", "claude"),
                      help="command that runs claude (shell-split, default: claude)")
     run.add_argument("--model", help="passed through as --model")
+    run.add_argument("--ladder",
+                     help="models from most to least expensive, e.g. opus,sonnet,haiku. A stalled "
+                          "attempt reroutes to the next rung instead of waiting (replaces --model)")
     run.add_argument("--max-budget-usd", type=float, help="passed through as --max-budget-usd")
     run.add_argument("--claude-arg", action="append", help="extra argument passed to claude (repeatable)")
     run.add_argument("--idle-timeout", type=float, default=600.0,

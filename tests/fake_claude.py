@@ -6,6 +6,7 @@ FAKE_CLAUDE_MODE selects the behaviour:
   limit         result with is_error=true and the plan-limit text, exit 1
   error         result with is_error=true and an HTTP 500 text, exit 1
   flaky-hang    first call hangs, later calls return ok (state in FAKE_CLAUDE_STATE)
+  limit-except-model  plan-limit result unless --model equals FAKE_CLAUDE_OK_MODEL (ok then)
 """
 
 import json
@@ -15,6 +16,10 @@ import sys
 import time
 
 mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
+if mode == "limit-except-model":
+    argv = sys.argv[1:]
+    model = argv[argv.index("--model") + 1] if "--model" in argv else None
+    mode = "ok" if model == os.environ.get("FAKE_CLAUDE_OK_MODEL") else "limit"
 if mode == "flaky-hang":
     counter = pathlib.Path(os.environ["FAKE_CLAUDE_STATE"])
     calls = int(counter.read_text()) if counter.exists() else 0
